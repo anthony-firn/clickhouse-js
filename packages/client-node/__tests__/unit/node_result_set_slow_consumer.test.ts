@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { Readable } from "node:stream";
+import { pipeline, Readable, Writable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ClickHouseError, ResultSet, type Row } from "../../src";
 
@@ -168,6 +168,61 @@ describe("[Node.js] mid-stream errors with a slow consumer", () => {
     }
     await sleep(0);
     expect(source.destroyed).toBe(true);
+  });
+
+  // The caller stops the query with `destroy()` while the response still
+  // arrives (#1252). This is a stop, not an error.
+  it.each([
+    [
+      "in a for await loop",
+      async (stream: Readable) => {
+        for await (const _ of stream) {
+          stream.destroy();
+          break;
+        }
+      },
+    ],
+    [
+      "before a read",
+      async (stream: Readable) => {
+        stream.destroy();
+      },
+    ],
+  ])(
+    "does not log an error when the caller destroys the stream %s",
+    async (_, stop) => {
+      const source = new Readable({ read() {} });
+      source.push(Buffer.from(rows));
+      const { rs, span, log_error } = makeResultSetWithSpan([], source);
+      await stop(rs.stream());
+      await sleep(0);
+      expect(source.destroyed).toBe(true);
+      expect(log_error).not.toHaveBeenCalled();
+      expect(span.end).toHaveBeenCalledTimes(1);
+      expect(span.recordException).not.toHaveBeenCalled();
+    },
+  );
+
+  // Guards the `errored` check of #1252: `pipeline()` destroys the stream
+  // with its own `ERR_STREAM_PREMATURE_CLOSE` error, so it is still logged.
+  it("logs an error when the destination of a pipeline closes early", async () => {
+    const source = new Readable({ read() {} });
+    source.push(Buffer.from(rows));
+    const { rs, log_error } = makeResultSet(source);
+    const destination = new Writable({
+      objectMode: true,
+      write(_chunk, _encoding, callback) {
+        destination.destroy();
+        callback();
+      },
+    });
+    const error = await new Promise((resolve) =>
+      pipeline(rs.stream(), destination, resolve),
+    );
+    await sleep(0);
+    expect(error).toMatchObject({ code: "ERR_STREAM_PREMATURE_CLOSE" });
+    expect(log_error).toHaveBeenCalledTimes(1);
+    expect(log_error).toHaveBeenCalledWith(error);
   });
 
   it.each(["CSV", "TabSeparated"] as const)(
@@ -413,10 +468,13 @@ describe("[Node.js] mid-stream errors with a slow consumer", () => {
     const source = new Readable({ read() {} });
     source.push(Buffer.from(rows));
     setImmediate(() => source.destroy());
-    const { rs } = makeResultSet(source);
+    const { rs, log_error } = makeResultSet(source);
     const { received, error } = await consumers["a slow async iterator"](rs);
     expect(received).toEqual([{ n: 1 }, { n: 2 }]);
     expect(error).toMatchObject({ code: "ERR_STREAM_PREMATURE_CLOSE" });
+    // Not a stop of the caller: the response is incomplete (#1252).
+    expect(log_error).toHaveBeenCalledTimes(1);
+    expect(log_error).toHaveBeenCalledWith(error);
   });
 
   it("rejects json() after close()", async () => {

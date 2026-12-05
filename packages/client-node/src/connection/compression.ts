@@ -3,6 +3,7 @@ import { ClickHouseLogLevel } from "../common/index";
 import type Http from "http";
 import Stream from "stream";
 import Zlib from "zlib";
+import { resultSetClosedMessage } from "../result_set";
 
 type DecompressResponseResult =
   { response: Stream.Readable } | { error: Error };
@@ -100,7 +101,11 @@ function decompress(
     decompressor.flush(() => decompressor.destroy(err));
   });
   decompressor.on("error", (err) => {
-    if (log_level <= ClickHouseLogLevel.ERROR) {
+    // `ResultSet.close()` stops the response: not a decompression failure.
+    if (
+      err.message !== resultSetClosedMessage &&
+      log_level <= ClickHouseLogLevel.ERROR
+    ) {
       log_writer.error({
         message: "An error occurred while decompressing the response",
         err,

@@ -133,6 +133,45 @@ describe.each(Object.entries(compressors))(
       expect(res.destroyed).toBe(true);
     });
 
+    // `close()` is a stop of the caller, not a decompression failure (#1252).
+    it.each([
+      ["before a read", false],
+      ["after stream()", true],
+    ])(
+      "does not log an error when ResultSet.close() stops the response %s",
+      async (_, callStream) => {
+        const res = response(codec, compress(Buffer.from(text)));
+        const { stream, errorSpy } = decompress(res);
+        const log_error = vi.fn();
+        const rs = ResultSet.instance({
+          stream,
+          format: "JSONEachRow",
+          query_id: "test",
+          log_error,
+          response_headers: {},
+        });
+        if (callStream) {
+          rs.stream().on("error", () => {
+            // expected: the stream fails with the closure error
+          });
+        }
+        rs.close();
+        await sleep(0);
+        expect(res.destroyed).toBe(true);
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(log_error).not.toHaveBeenCalled();
+      },
+    );
+
+    it("logs an error when the response is not valid compressed data", async () => {
+      const res = response(codec, Buffer.from(text));
+      res.push(null);
+      const { stream, errorSpy } = decompress(res);
+      const result = await readAll(stream);
+      expect(result.error).toBeInstanceOf(Error);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
+
     it("gives a slow ResultSet consumer all rows, then the server error, when the response is aborted after the error", async () => {
       const res = response(codec, compress(Buffer.from(text + errorRow)));
       const { stream } = decompress(res);

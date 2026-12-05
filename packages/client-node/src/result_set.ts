@@ -522,7 +522,10 @@ export class ResultSet<
         err &&
         err !== reportedError &&
         err.name !== "AbortError" &&
-        err.message !== resultSetClosedMessage
+        err.message !== resultSetClosedMessage &&
+        // `destroy()` with no error: the caller stopped the query. `finished`
+        // gives `ERR_STREAM_PREMATURE_CLOSE`, but the stream has no error.
+        !(err.code === "ERR_STREAM_PREMATURE_CLOSE" && !toRows.errored)
       ) {
         logError(err);
         resultSet.finishSpan(err);
@@ -637,7 +640,9 @@ class RowsTransform extends Transform {
 }
 
 const streamAlreadyConsumedMessage = "Stream has been already consumed";
-const resultSetClosedMessage = "ResultSet has been closed";
+/** The message of the error that `close()` destroys the response stream with.
+ *  The decompressor of the response does not log this error. */
+export const resultSetClosedMessage = "ResultSet has been closed";
 /** The error emitted by `close()` only signals the closure: without a listener,
  *  destroying a stream that has none would throw it as uncaught. */
 function ignoreClosureError(): void {
